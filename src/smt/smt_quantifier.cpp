@@ -291,7 +291,8 @@ namespace smt {
                           unsigned max_generation,
                           unsigned min_top_generation,
                           unsigned max_top_generation,
-                          vector<std::tuple<enode *, enode *>> & used_enodes) {
+                          vector<std::tuple<enode *, enode *>> & used_enodes,
+                          ptr_vector<enode> const * gen_enodes) {
 
             // Try higher-order refinement first
             if (pat && m_plugin->refine_instance(q, pat, num_bindings, bindings, max_generation, min_top_generation, max_top_generation, used_enodes))
@@ -313,7 +314,7 @@ namespace smt {
                 if (has_trace_stream()) {
                     log_add_instance(f, q, pat, num_bindings, bindings, used_enodes);
                 }
-                m_qi_queue.insert(f, pat, max_generation, min_top_generation, max_top_generation); // TODO
+                m_qi_queue.insert(f, pat, max_generation, min_top_generation, max_top_generation, gen_enodes); // TODO
                 m_num_instances++;
             }
 
@@ -356,6 +357,10 @@ namespace smt {
 
         void restart_eh() {
             m_plugin->restart_eh();
+        }
+
+        void generations_lowered_eh(ptr_vector<enode> const & lowered) {
+            m_qi_queue.generations_lowered_eh(lowered);
         }
 
         void push() {
@@ -482,8 +487,9 @@ namespace smt {
                                           unsigned max_generation,
                                           unsigned min_top_generation,
                                           unsigned max_top_generation,
-                                          vector<std::tuple<enode *, enode *>> & used_enodes) {
-        return m_imp->add_instance(q, pat, num_bindings, bindings, max_generation, min_top_generation, max_top_generation, used_enodes);
+                                          vector<std::tuple<enode *, enode *>> & used_enodes,
+                                          ptr_vector<enode> const * gen_enodes) {
+        return m_imp->add_instance(q, pat, num_bindings, bindings, max_generation, min_top_generation, max_top_generation, used_enodes, gen_enodes);
     }
 
     bool quantifier_manager::add_instance(quantifier * q, unsigned num_bindings, enode * const * bindings, unsigned generation) {
@@ -510,6 +516,10 @@ namespace smt {
 
     void quantifier_manager::relevant_eh(enode * n) {
         m_imp->relevant_eh(n);
+    }
+
+    void quantifier_manager::generations_lowered_eh(ptr_vector<enode> const & lowered) {
+        m_imp->generations_lowered_eh(lowered);
     }
 
     final_check_status quantifier_manager::final_check_eh(bool full) {

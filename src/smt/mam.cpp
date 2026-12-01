@@ -1827,6 +1827,7 @@ namespace {
         const instruction *  m_instr;
         unsigned             m_old_max_generation;
         unsigned             m_old_used_enodes_size;
+        unsigned             m_old_gen_enodes_size;
         union {
             enode *  m_curr;
             struct {
@@ -1865,6 +1866,10 @@ namespace {
         // structure of the trigger, the second element gives the term that argument is replaced with in order to match the trigger. Used for logging purposes only.
         vector<std::tuple<enode *, enode *>> m_used_enodes;
         unsigned            m_curr_used_enodes_size;
+        // the matched enodes whose generation contributed to m_max_generation. Together with the
+        // bindings, the generation of a match is computed from them (see qi_queue::add_record).
+        ptr_vector<enode>   m_gen_enodes;
+        unsigned            m_curr_gen_enodes_size;
         ptr_vector<enode>   m_pattern_instances; // collect the pattern instances... used for computing min_top_generation and max_top_generation
         unsigned_vector     m_min_top_generation, m_max_top_generation;
 
@@ -1882,6 +1887,7 @@ namespace {
 
         void update_max_generation(enode * n, enode * prev) {
             m_max_generation = std::max(m_max_generation, m_context.get_generation(n));
+            m_gen_enodes.push_back(n);
 
             if (m.has_trace_stream() || is_trace_enabled(TraceTag::causality))
                 m_used_enodes.push_back(std::make_tuple(prev, n));
@@ -2194,6 +2200,7 @@ namespace {
         bp.m_instr                = c;
         bp.m_old_max_generation   = m_max_generation;
         bp.m_old_used_enodes_size = m_used_enodes.size();
+        bp.m_old_gen_enodes_size  = m_gen_enodes.size();
         if (best_v == nullptr) {
             TRACE(mam_bug, tout << "m_top: " << m_top << ", m_backtrack_stack.size(): " << m_backtrack_stack.size() << "\n";
                   tout << *c << "\n";);
@@ -2302,6 +2309,8 @@ namespace {
         m_pattern_instances.push_back(n);
 
         m_max_generation = m_context.get_generation(n);
+        m_gen_enodes.reset();
+        m_gen_enodes.push_back(n);
 
         if (m.has_trace_stream() || is_trace_enabled(TraceTag::causality)) {
             m_used_enodes.reset();
@@ -2455,6 +2464,7 @@ namespace {
             m_backtrack_stack[m_top].m_instr                = m_pc;
             m_backtrack_stack[m_top].m_old_max_generation   = m_max_generation;
             m_backtrack_stack[m_top].m_old_used_enodes_size = m_used_enodes.size();
+            m_backtrack_stack[m_top].m_old_gen_enodes_size  = m_gen_enodes.size();
             m_top++;
             m_pc = m_pc->m_next;
             goto main_loop;
@@ -2470,6 +2480,7 @@ namespace {
                  m_oreg = static_cast<const bind *>(m_pc)->m_oreg;                                                      \
                  m_curr_max_generation = m_max_generation;                                                              \
                  m_curr_used_enodes_size = m_used_enodes.size();                                                        \
+                 m_curr_gen_enodes_size = m_gen_enodes.size();                                                          \
                  m_app  = get_first_f_app(static_cast<const bind *>(m_pc)->m_label, static_cast<const bind *>(m_pc)->m_num_args, m_n1); \
                  if (!m_app)                                                                                            \
                      goto backtrack;                                                                                    \
@@ -2477,6 +2488,7 @@ namespace {
                  m_backtrack_stack[m_top].m_instr              = m_pc;                                                  \
                  m_backtrack_stack[m_top].m_old_max_generation = m_curr_max_generation;                                 \
                  m_backtrack_stack[m_top].m_old_used_enodes_size = m_curr_used_enodes_size;                             \
+                 m_backtrack_stack[m_top].m_old_gen_enodes_size = m_curr_gen_enodes_size;                               \
                  m_backtrack_stack[m_top].m_curr               = m_app;                                                 \
                  m_top++;
 
@@ -2549,7 +2561,7 @@ namespace {
                            static_cast<const yield *>(m_pc)->m_pat,                                     \
                            NUM,                                                                         \
                            m_bindings.begin(),                                                          \
-                           m_max_generation, m_used_enodes)
+                           m_max_generation, m_used_enodes, &m_gen_enodes)
             ON_MATCH(1);
             goto backtrack;
 
@@ -2706,6 +2718,7 @@ namespace {
         }
         backtrack_point & bp = m_backtrack_stack[m_top - 1];
         m_max_generation     = bp.m_old_max_generation;
+        m_gen_enodes.shrink(bp.m_old_gen_enodes_size);
 
         if (m.has_trace_stream() || is_trace_enabled(TraceTag::causality))
             m_used_enodes.shrink(bp.m_old_used_enodes_size);
@@ -3942,7 +3955,8 @@ namespace {
         }
 #endif
 
-        void on_match(quantifier * qa, app * pat, unsigned num_bindings, enode * const * bindings, unsigned max_generation, vector<std::tuple<enode *, enode *>> & used_enodes) override {
+        void on_match(quantifier * qa, app * pat, unsigned num_bindings, enode * const * bindings, unsigned max_generation, vector<std::tuple<enode *, enode *>> & used_enodes,
+                      ptr_vector<enode> const * gen_enodes) override {
             TRACE(trigger_bug, tout << "found match " << mk_pp(qa, m) << "\n";);
 #ifdef Z3DEBUG
             if (m_check_missing_instances) {
@@ -3960,7 +3974,7 @@ namespace {
 #endif
             unsigned min_gen = 0, max_gen = 0;
             m_interpreter.get_min_max_top_generation(min_gen, max_gen);
-            m_context.add_instance(qa, pat, num_bindings, bindings, max_generation, min_gen, max_gen, used_enodes);
+            m_context.add_instance(qa, pat, num_bindings, bindings, max_generation, min_gen, max_gen, used_enodes, gen_enodes);
         }
 
         bool is_shared(enode * n) const override {

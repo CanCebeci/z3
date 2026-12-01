@@ -35,6 +35,7 @@ namespace smt {
 
     struct qi_queue_stats {
         unsigned m_num_instances, m_num_lazy_instances;
+        unsigned m_num_lowered_matches, m_num_lowered_instances, m_num_promoted_instances;
         void reset() { memset(this, 0, sizeof(qi_queue_stats)); }
         qi_queue_stats() { reset(); }
     };
@@ -59,8 +60,45 @@ namespace smt {
             float         m_cost;
             unsigned      m_generation:31;
             unsigned      m_instantiated:1;
+            unsigned      m_record = UINT_MAX; // index in m_records, or UINT_MAX
             entry(fingerprint * f, float c, unsigned g):m_qb(f), m_cost(c), m_generation(g), m_instantiated(false) {}
         };
+
+        /**
+           \brief The generation provenance of a match found by the MAM.
+
+           The match generation is the largest generation among the match's enodes. The
+           dominators are the enodes that have it, and the runner-up is the largest generation
+           of the others. When a dominator's generation drops, the match generation becomes
+           max(runner-up, current generation of the dominators). Once it reaches the runner-up,
+           the record cannot be lowered any further.
+
+           Records follow the scopes of the queue. Generations are not restored on backtracking,
+           so a lowered record keeps its lower generation.
+        */
+        enum record_state { NEW_ENTRY, DELAYED_ENTRY, INSTANTIATED, DROPPED };
+        struct match_record {
+            fingerprint * m_qb;
+            app *         m_pat;
+            unsigned      m_stamp;
+            unsigned      m_generation;
+            unsigned      m_runner_up;
+            unsigned      m_min_top_generation;
+            unsigned      m_max_top_generation;
+            unsigned      m_dominators_begin;     // in m_record_dominators
+            unsigned      m_num_dominators;
+            record_state  m_state = NEW_ENTRY;
+            unsigned      m_entry_idx;            // in m_new_entries or m_delayed_entries, depending on m_state
+            expr *        m_instance = nullptr;   // the lemma, if it was instantiated and internalized
+            unsigned      m_instance_generation = 0;
+        };
+        svector<match_record>         m_records;
+        ptr_vector<enode>             m_record_dominators;
+        // owner id of an enode -> (record, stamp) of the records it dominates. Entries whose
+        // record was popped are recognized by the stamp and removed lazily.
+        vector<svector<std::pair<unsigned, unsigned>>> m_dominated_records;
+        unsigned                      m_record_stamp = 0;
+        unsigned_vector               m_promoted;  // delayed entries whose cost dropped to the eager threshold
         svector<entry>                m_new_entries;
         svector<entry>                m_delayed_entries;
         expr_ref_vector               m_instances;
@@ -69,6 +107,8 @@ namespace smt {
             unsigned   m_delayed_entries_lim;
             unsigned   m_instances_lim;
             unsigned   m_instantiated_trail_lim;
+            unsigned   m_records_lim;
+            unsigned   m_record_dominators_lim;
         };
         svector<scope>                m_scopes;
 
@@ -77,6 +117,14 @@ namespace smt {
         float get_cost(quantifier * q, app * pat, unsigned generation, unsigned min_top_generation, unsigned max_top_generation);
         unsigned get_new_gen(quantifier * q, unsigned generation, float cost);
         void instantiate(entry & ent);
+        void add_record(entry & ent, app * pat, unsigned min_top_generation, unsigned max_top_generation,
+                        ptr_vector<enode> const & gen_enodes);
+        void index_record(enode * n, unsigned rid);
+        void lower_records_of(unsigned owner_id);
+        void lower_record(unsigned rid);
+        void lower_instance(match_record & r, quantifier * q, float cost);
+        void drop_new_entries();
+        void instantiate_promoted();
         void get_min_max_costs(float & min, float & max) const;
         void display_instance_profile(fingerprint * f, quantifier * q, unsigned num_bindings, enode * const * bindings, unsigned proof_id, unsigned generation);
 
@@ -87,9 +135,11 @@ namespace smt {
            \brief Insert a new quantifier in the queue, f contains the quantifier and bindings.
            f->get_data() is the quantifier.
         */
-        void insert(fingerprint * f, app * pat, unsigned generation, unsigned min_top_generation, unsigned max_top_generation);
+        void insert(fingerprint * f, app * pat, unsigned generation, unsigned min_top_generation, unsigned max_top_generation,
+                    ptr_vector<enode> const * gen_enodes = nullptr);
         void instantiate();
-        bool has_work() const { return !m_new_entries.empty(); }
+        bool has_work() const { return !m_new_entries.empty() || !m_promoted.empty(); }
+        void generations_lowered_eh(ptr_vector<enode> const & lowered);
         void init_search_eh();
         bool final_check_eh();
         void push_scope();

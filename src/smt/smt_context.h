@@ -161,6 +161,9 @@ namespace smt {
         enode_vector                m_empty_vector;
         cg_table                    m_cg_table;
         enode_generation_table      m_sticky_generation_updates;
+        ptr_vector<enode>           m_lowered_generations; // enodes whose generation dropped while m_record_lowered_generations is set
+        ptr_vector<enode>           m_lowered_generations_batch;
+        bool                        m_record_lowered_generations = false;
         vector<std::pair<enode*, unsigned>>      m_r1_parent_generations; // temporary field used to cache generations between remove_parents_from_cg_table and reinsert_parents_into_cg_table
         struct new_eq {
             enode *                 m_lhs;
@@ -1138,7 +1141,8 @@ namespace smt {
         bool contains_instance(quantifier * q, unsigned num_bindings, enode * const * bindings);
 
         bool add_instance(quantifier * q, app * pat, unsigned num_bindings, enode * const * bindings, 
-            unsigned max_generation, unsigned min_top_generation, unsigned max_top_generation, vector<std::tuple<enode *, enode*>> & used_enodes /*gives the equalities used for the pattern match, see mam.cpp for more info*/);
+            unsigned max_generation, unsigned min_top_generation, unsigned max_top_generation, vector<std::tuple<enode *, enode*>> & used_enodes /*gives the equalities used for the pattern match, see mam.cpp for more info*/,
+            ptr_vector<enode> const * gen_enodes = nullptr /*the matched enodes the generation was computed from, see qi_queue::add_record*/);
 
         void set_global_generation(unsigned generation) { m_generation = generation; }
 
@@ -1776,11 +1780,9 @@ namespace smt {
 
         void internalize_proxies(expr_ref_vector const& asms, vector<std::pair<expr*,expr_ref>>& asm2proxy);
 
-        void internalize_instance(expr * body, proof * pr, unsigned generation) {
-            internalize_assertion(body, pr, generation);
-            if (relevancy())
-                m_case_split_queue->internalize_instance_eh(body, generation);
-        }
+        void internalize_instance(expr * body, proof * pr, unsigned generation);
+
+        void lower_instance_generation(expr * body, unsigned generation);
 
         unsigned get_unsat_core_size() const {
             return m_unsat_core.size();

@@ -133,7 +133,8 @@ namespace smt {
         return std::max(generation + 1, static_cast<unsigned>(r));
     }
 
-    void qi_queue::insert(fingerprint * f, app * pat, unsigned generation, unsigned min_top_generation, unsigned max_top_generation) {
+    void qi_queue::insert(fingerprint * f, app * pat, unsigned generation, unsigned min_top_generation, unsigned max_top_generation,
+                          ptr_vector<enode> const * gen_enodes) {
         quantifier * q         = static_cast<quantifier*>(f->get_data());
         float cost             = get_cost(q, pat, generation, min_top_generation, max_top_generation);
         TRACE(qi_queue_detail,
@@ -145,6 +146,194 @@ namespace smt {
               tout << "\n";);
         TRACE(new_entries_bug, tout << "[qi:insert]\n";);
         m_new_entries.push_back(entry(f, cost, generation));
+        if (gen_enodes)
+            add_record(m_new_entries.back(), pat, min_top_generation, max_top_generation, *gen_enodes);
+    }
+
+    /**
+       \brief Record the generation provenance of a match found by the MAM. Its generation was
+       computed from the matched enodes and the bindings (the fingerprint's arguments).
+    */
+    void qi_queue::add_record(entry & ent, app * pat, unsigned min_top_generation, unsigned max_top_generation,
+                              ptr_vector<enode> const & gen_enodes) {
+        quantifier * q = static_cast<quantifier*>(ent.m_qb->get_data());
+        unsigned generation = ent.m_generation;
+        // The quantifier's own generation is a floor that no enode can lower.
+        unsigned runner_up = m_qm.get_generation(q);
+        if (generation <= runner_up)
+            return;
+        unsigned begin = m_record_dominators.size();
+        auto add = [&](enode * n) {
+            unsigned g = m_context.get_generation(n);
+            if (g < generation) {
+                runner_up = std::max(runner_up, g);
+                return;
+            }
+            for (unsigned i = begin; i < m_record_dominators.size(); ++i)
+                if (m_record_dominators[i] == n)
+                    return;
+            m_record_dominators.push_back(n);
+        };
+        for (enode * n : gen_enodes)
+            add(n);
+        for (unsigned i = 0; i < ent.m_qb->get_num_args(); ++i)
+            add(ent.m_qb->get_arg(i));
+        unsigned num_dominators = m_record_dominators.size() - begin;
+        if (num_dominators == 0 || generation <= runner_up) {
+            m_record_dominators.shrink(begin);
+            return;
+        }
+        unsigned rid = m_records.size();
+        match_record r;
+        r.m_qb                 = ent.m_qb;
+        r.m_pat                = pat;
+        r.m_stamp              = ++m_record_stamp;
+        r.m_generation         = generation;
+        r.m_runner_up          = runner_up;
+        r.m_min_top_generation = min_top_generation;
+        r.m_max_top_generation = max_top_generation;
+        r.m_dominators_begin   = begin;
+        r.m_num_dominators     = num_dominators;
+        r.m_entry_idx          = m_new_entries.size() - 1;
+        m_records.push_back(r);
+        ent.m_record = rid;
+        for (unsigned i = begin; i < m_record_dominators.size(); ++i) {
+            enode * d = m_record_dominators[i];
+            index_record(d, rid);
+            // The generation of d is stored in its congruence root, which is lowered when
+            // another member of the class is re-derived at a lower generation.
+            enode * root = m_context.get_cg_root(d);
+            if (root != d)
+                index_record(root, rid);
+        }
+    }
+
+    void qi_queue::index_record(enode * n, unsigned rid) {
+        unsigned id = n->get_owner_id();
+        if (id >= m_dominated_records.size())
+            m_dominated_records.resize(id + 1);
+        m_dominated_records[id].push_back({rid, m_records[rid].m_stamp});
+    }
+
+    /**
+       \brief The generation of the given enodes dropped. Lower the generation of the matches
+       they dominate.
+    */
+    void qi_queue::generations_lowered_eh(ptr_vector<enode> const & lowered) {
+        for (enode * n : lowered) {
+            lower_records_of(n->get_owner_id());
+            enode * root = m_context.get_cg_root(n);
+            if (root != n)
+                lower_records_of(root->get_owner_id());
+        }
+    }
+
+    void qi_queue::lower_records_of(unsigned owner_id) {
+        if (owner_id >= m_dominated_records.size())
+            return;
+        // lower_record does not add index entries, so the reference stays valid.
+        auto & recs = m_dominated_records[owner_id];
+        unsigned j = 0;
+        for (unsigned i = 0; i < recs.size(); ++i) {
+            auto [rid, stamp] = recs[i];
+            if (rid >= m_records.size() || m_records[rid].m_stamp != stamp)
+                continue; // popped
+            recs[j++] = recs[i];
+            lower_record(rid);
+        }
+        recs.shrink(j);
+    }
+
+    void qi_queue::lower_record(unsigned rid) {
+        match_record & r = m_records[rid];
+        if (r.m_state == DROPPED || r.m_generation <= r.m_runner_up)
+            return;
+        enode ** doms = m_record_dominators.data() + r.m_dominators_begin;
+        unsigned generation = r.m_runner_up;
+        for (unsigned i = 0; i < r.m_num_dominators; ++i)
+            generation = std::max(generation, m_context.get_generation(doms[i]));
+        if (generation >= r.m_generation)
+            return;
+        // Keep the dominators that still have the match generation. Ties with the runner-up
+        // do not matter: the record cannot be lowered below it.
+        unsigned j = 0;
+        if (generation > r.m_runner_up)
+            for (unsigned i = 0; i < r.m_num_dominators; ++i)
+                if (m_context.get_generation(doms[i]) == generation)
+                    doms[j++] = doms[i];
+        r.m_num_dominators = j;
+        r.m_generation = generation;
+        m_stats.m_num_lowered_matches++;
+
+        quantifier * q = static_cast<quantifier*>(r.m_qb->get_data());
+        float cost = get_cost(q, r.m_pat, generation, r.m_min_top_generation, r.m_max_top_generation);
+        TRACE(qi_queue, tout << "lowered match of " << q->get_qid() << " to generation " << generation << ", cost " << cost << "\n";);
+        switch (r.m_state) {
+        case NEW_ENTRY: {
+            entry & e = m_new_entries[r.m_entry_idx];
+            e.m_cost = cost;
+            e.m_generation = generation;
+            break;
+        }
+        case DELAYED_ENTRY: {
+            entry & e = m_delayed_entries[r.m_entry_idx];
+            e.m_cost = cost;
+            e.m_generation = generation;
+            if (e.m_instantiated)
+                lower_instance(r, q, cost);
+            else if (cost <= m_eager_cost_threshold)
+                m_promoted.push_back(r.m_entry_idx);
+            break;
+        }
+        case INSTANTIATED:
+            lower_instance(r, q, cost);
+            break;
+        case DROPPED:
+            break;
+        }
+    }
+
+    /**
+       \brief The match of an instance that was already internalized got a lower generation.
+       Lower the generation of the instance's terms instead of adding it again.
+    */
+    void qi_queue::lower_instance(match_record & r, quantifier * q, float cost) {
+        if (!r.m_instance)
+            return;
+        unsigned gen = get_new_gen(q, r.m_generation, cost);
+        if (gen >= r.m_instance_generation)
+            return;
+        r.m_instance_generation = gen;
+        m_stats.m_num_lowered_instances++;
+        m_context.lower_instance_generation(r.m_instance, gen);
+    }
+
+    void qi_queue::drop_new_entries() {
+        for (entry const & e : m_new_entries)
+            if (e.m_record < m_records.size() && m_records[e.m_record].m_state == NEW_ENTRY)
+                m_records[e.m_record].m_state = DROPPED;
+    }
+
+    /**
+       \brief Instantiate the delayed entries whose cost dropped to the eager threshold because
+       their match generation was lowered.
+    */
+    void qi_queue::instantiate_promoted() {
+        while (!m_promoted.empty()) {
+            if (m_context.get_cancel_flag() || m_context.inconsistent())
+                break;
+            unsigned i = m_promoted.back();
+            m_promoted.pop_back();
+            if (i >= m_delayed_entries.size())
+                continue;
+            entry & e = m_delayed_entries[i];
+            if (e.m_instantiated || e.m_cost > m_eager_cost_threshold)
+                continue;
+            m_instantiated_trail.push_back(i);
+            m_stats.m_num_promoted_instances++;
+            instantiate(e);
+        }
+        m_promoted.reset();
     }
 
     void qi_queue::instantiate() {
@@ -162,15 +351,23 @@ namespace smt {
             quantifier * qa    = static_cast<quantifier*>(f->get_data());
 
             if (curr.m_cost <= m_eager_cost_threshold) {
+                if (curr.m_record != UINT_MAX)
+                    m_records[curr.m_record].m_state = INSTANTIATED;
                 instantiate(curr);
             }
             else if (m_params.m_qi_promote_unsat && m_checker.is_unsat(qa->get_expr(), f->get_num_args(), f->get_args())) {
                 // do not delay instances that produce a conflict.
                 TRACE(qi_unsat, tout << "promoting instance that produces a conflict\n" << mk_pp(qa, m) << "\n";);
+                if (curr.m_record != UINT_MAX)
+                    m_records[curr.m_record].m_state = INSTANTIATED;
                 instantiate(curr);
             }
             else {
                 TRACE(qi_queue, tout << "delaying quantifier instantiation... " << f << "\n" << mk_pp(qa, m) << "\ncost: " << curr.m_cost << "\n";);
+                if (curr.m_record != UINT_MAX) {
+                    m_records[curr.m_record].m_state = DELAYED_ENTRY;
+                    m_records[curr.m_record].m_entry_idx = m_delayed_entries.size();
+                }
                 m_delayed_entries.push_back(curr);
             }
 
@@ -182,7 +379,9 @@ namespace smt {
                 since_last_check = 0;
             }
         }
+        drop_new_entries();
         m_new_entries.reset();
+        instantiate_promoted();
         TRACE(new_entries_bug, tout << "[qi:instantiate]\n";);
     }
 
@@ -207,6 +406,9 @@ namespace smt {
         enode * const * bindings = f->get_args();
 
         ent.m_instantiated = true;
+        match_record * rec = ent.m_record < m_records.size() ? &m_records[ent.m_record] : nullptr;
+        if (rec)
+            rec->m_instance = nullptr;
                 
         TRACE(qi_queue_profile, tout << q->get_qid() << ", gen: " << generation << " " << *f << " cost: " << ent.m_cost << "\n";);
 
@@ -330,6 +532,11 @@ namespace smt {
         m_stats.m_num_instances++;
         unsigned gen = get_new_gen(q, generation, ent.m_cost);
         display_instance_profile(f, q, num_bindings, bindings, proof_id, gen);
+        if (rec) {
+            // Set before internalizing: internalizing may lower this match's own generation.
+            rec->m_instance = lemma;
+            rec->m_instance_generation = gen;
+        }
         m_context.internalize_instance(lemma, pr1, gen);
         TRACE_CODE({
             static unsigned num_useless = 0;
@@ -369,6 +576,8 @@ namespace smt {
         s.m_delayed_entries_lim    = m_delayed_entries.size();
         s.m_instances_lim          = m_instances.size();
         s.m_instantiated_trail_lim = m_instantiated_trail.size();
+        s.m_records_lim            = m_records.size();
+        s.m_record_dominators_lim  = m_record_dominators.size();
     }
 
     void qi_queue::pop_scope(unsigned num_scopes) {
@@ -381,13 +590,21 @@ namespace smt {
         m_instantiated_trail.shrink(old_sz);
         m_delayed_entries.shrink(s.m_delayed_entries_lim);
         m_instances.shrink(s.m_instances_lim);
+        drop_new_entries();
         m_new_entries.reset();
+        m_promoted.reset();
+        m_records.shrink(s.m_records_lim);
+        m_record_dominators.shrink(s.m_record_dominators_lim);
         m_scopes.shrink(new_lvl);
         TRACE(new_entries_bug, tout << "[qi:pop-scope]\n";);
     }
 
     void qi_queue::reset() {
         m_new_entries.reset();
+        m_promoted.reset();
+        m_records.reset();
+        m_record_dominators.reset();
+        m_dominated_records.reset();
         m_delayed_entries.reset();
         m_instances.reset();
         m_scopes.reset();
@@ -395,6 +612,7 @@ namespace smt {
 
     void qi_queue::init_search_eh() {
         m_subst.reset();
+        drop_new_entries();
         m_new_entries.reset();
     }
 
@@ -505,6 +723,9 @@ namespace smt {
     void qi_queue::collect_statistics(::statistics & st) const {
         st.update("quant instantiations", m_stats.m_num_instances);
         st.update("lazy quant instantiations", m_stats.m_num_lazy_instances);
+        st.update("lowered matches", m_stats.m_num_lowered_matches);
+        st.update("lowered instances", m_stats.m_num_lowered_instances);
+        st.update("promoted quant instantiations", m_stats.m_num_promoted_instances);
         st.update("missed quant instantiations", m_delayed_entries.size());
         float min, max;
         get_min_max_costs(min, max);
