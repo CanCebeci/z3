@@ -101,6 +101,7 @@ namespace smt {
         trans_justification m_trans;            //!< A justification for the enode being equal to its root.
         approx_set          m_lbls;
         approx_set          m_plbls;
+        unsigned_vector     m_dominated_records; //!< Match records of the qi_queue whose generation this enode dominates.
         enode *             m_args[0];          //!< Cached args
 
         friend class context;
@@ -433,6 +434,10 @@ namespace smt {
         
         const approx_set & get_plbls() const {
             return m_plbls;
+        }
+
+        unsigned_vector & get_dominated_records() {
+            return m_dominated_records;
         }
 
         void display_lbls(std::ostream & out) const;
