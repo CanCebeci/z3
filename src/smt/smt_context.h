@@ -161,7 +161,7 @@ namespace smt {
         enode_vector                m_empty_vector;
         cg_table                    m_cg_table;
         enode_generation_table      m_sticky_generation_updates;
-        ptr_vector<enode>           m_lowered_generations; // enodes whose generation dropped while m_record_lowered_generations is set
+        ptr_vector<enode>           m_lowered_generations; // enodes whose generation dropped in a congruence merge, or while m_record_lowered_generations is set; see propagate_lowered_generations
         ptr_vector<enode>           m_lowered_generations_batch;
         bool                        m_record_lowered_generations = false;
         vector<std::pair<enode*, unsigned>>      m_r1_parent_generations; // temporary field used to cache generations between remove_parents_from_cg_table and reinsert_parents_into_cg_table
@@ -1783,6 +1783,8 @@ namespace smt {
         void internalize_instance(expr * body, proof * pr, unsigned generation);
 
         void lower_instance_generation(expr * body, unsigned generation);
+
+        void propagate_lowered_generations();
 
         unsigned get_unsat_core_size() const {
             return m_unsat_core.size();

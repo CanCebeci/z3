@@ -1801,6 +1801,7 @@ namespace smt {
             m_relevancy_propagator->can_propagate() ||
             !m_atom_propagation_queue.empty() ||
             m_qmanager->can_propagate() ||
+            !m_lowered_generations.empty() ||
             can_theories_propagate() ||
             !m_eq_propagation_queue.empty() ||
             !m_th_eq_propagation_queue.empty() ||
@@ -1842,6 +1843,7 @@ namespace smt {
             }
             if (!get_cancel_flag()) {
 //                scoped_suspend_rlimit _suspend_cancel(m.limit(), at_base_level());
+                propagate_lowered_generations();
                 m_qmanager->propagate();
             }
             if (inconsistent())
@@ -2535,6 +2537,7 @@ namespace smt {
             unsigned new_lvl = m_scope_lvl - num_scopes;
 
             cache_generation(new_lvl);
+            m_lowered_generations.reset();
             m_qmanager->pop(num_scopes);
             m_case_split_queue->pop_scope(num_scopes);
 

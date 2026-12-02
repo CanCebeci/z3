@@ -118,16 +118,31 @@ namespace smt {
 
     /**
        \brief Internalize a quantifier instance. If that lowers the generation of existing enodes,
-       the quantifier manager lowers the generation of the matches they dominate. Lowering a match
-       may lower the terms of its instance, which may lower further matches, so this repeats until
-       no generation drops. It terminates because every round lowers some generation.
+       the matches they dominate are lowered (see propagate_lowered_generations).
     */
     void context::internalize_instance(expr * body, proof * pr, unsigned generation) {
-        flet<bool> _record(m_record_lowered_generations, true);
-        internalize_assertion(body, pr, generation);
-        lower_instance_generation(body, generation);
+        {
+            flet<bool> _record(m_record_lowered_generations, true);
+            internalize_assertion(body, pr, generation);
+            lower_instance_generation(body, generation);
+        }
         if (relevancy())
             m_case_split_queue->internalize_instance_eh(body, generation);
+        propagate_lowered_generations();
+    }
+
+    /**
+       \brief Tell the quantifier manager about the enodes whose generation dropped, so that it
+       lowers the generation of the matches they dominate. Lowering a match may lower the terms of
+       its instance, which may lower further matches, so this repeats until no generation drops.
+       It terminates because every round lowers some generation.
+
+       Generations drop while an instance is internalized, which drains the list right away, and
+       in congruence merges, whose drops wait for the next round of propagation. The list is
+       cleared on backtracking, since it may hold enodes that are deleted.
+    */
+    void context::propagate_lowered_generations() {
+        flet<bool> _record(m_record_lowered_generations, true);
         while (!m_lowered_generations.empty()) {
             m_lowered_generations_batch.reset();
             m_lowered_generations_batch.swap(m_lowered_generations);
@@ -223,6 +238,7 @@ namespace smt {
             return; // no-op
 
         e2->m_generation = e1_generation;
+        m_lowered_generations.push_back(e2);
     }
 
     void context::ts_visit_child(expr * n, bool gate_ctx, svector<expr_bool_pair> & todo, bool & visited) {
