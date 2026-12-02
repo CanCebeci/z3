@@ -111,6 +111,54 @@ namespace smt {
                 set_generation_sticky(e, m_generation);
             else
                 set_generation(e, m_generation);
+            if (m_record_lowered_generations)
+                m_lowered_generations.push_back(e);
+        }
+    }
+
+    /**
+       \brief Internalize a quantifier instance. If that lowers the generation of existing enodes,
+       the quantifier manager lowers the generation of the matches they dominate. Lowering a match
+       may lower the terms of its instance, which may lower further matches, so this repeats until
+       no generation drops. It terminates because every round lowers some generation.
+    */
+    void context::internalize_instance(expr * body, proof * pr, unsigned generation) {
+        flet<bool> _record(m_record_lowered_generations, true);
+        internalize_assertion(body, pr, generation);
+        if (relevancy())
+            m_case_split_queue->internalize_instance_eh(body, generation);
+        while (!m_lowered_generations.empty()) {
+            m_lowered_generations_batch.reset();
+            m_lowered_generations_batch.swap(m_lowered_generations);
+            m_qmanager->generations_lowered_eh(m_lowered_generations_batch);
+        }
+    }
+
+    /**
+       \brief Lower the generation of the terms of an instance that was internalized at a higher
+       generation. The walk follows expression arguments and stops at terms whose generation is
+       already below the new one: those were not created by this instance.
+    */
+    void context::lower_instance_generation(expr * body, unsigned generation) {
+        if (generation == 0)
+            return; // update_generation ignores generation 0.
+        flet<unsigned> _gen(m_generation, generation);
+        expr_mark visited;
+        ptr_buffer<expr> todo;
+        todo.push_back(body);
+        while (!todo.empty()) {
+            expr * curr = todo.back();
+            todo.pop_back();
+            if (!is_app(curr) || visited.is_marked(curr))
+                continue;
+            visited.mark(curr, true);
+            if (e_internalized(curr)) {
+                enode * e = get_enode(curr);
+                if (!e->is_eq() && get_generation(e) < generation)
+                    continue;
+                update_generation(e);
+            }
+            todo.append(to_app(curr)->get_num_args(), to_app(curr)->get_args());
         }
     }
 
