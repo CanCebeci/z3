@@ -125,6 +125,7 @@ namespace smt {
     void context::internalize_instance(expr * body, proof * pr, unsigned generation) {
         flet<bool> _record(m_record_lowered_generations, true);
         internalize_assertion(body, pr, generation);
+        lower_instance_generation(body, generation);
         if (relevancy())
             m_case_split_queue->internalize_instance_eh(body, generation);
         while (!m_lowered_generations.empty()) {
@@ -135,29 +136,47 @@ namespace smt {
     }
 
     /**
-       \brief Lower the generation of the terms of an instance that was internalized at a higher
-       generation. The walk follows expression arguments and stops at terms whose generation is
-       already below the new one: those were not created by this instance.
+       \brief Apply update_generation, at the given generation, to an instance and all of its
+       subterms. It is called after an instance is internalized, and again when the instance's
+       match generation drops.
+
+       Internalizing an expression does not reach all of its existing subterms: it stops at
+       terms that already exist, and theories may skip subterms that already have an enode.
+
+       The walk follows expression arguments, not enode arguments, because enodes may suppress
+       their arguments. It continues through subterms that have no enode. It stops at an enode
+       whose m_subterm_generation_ub is at most the given generation, since nothing below it can
+       drop. It cannot stop based on the enode's generation: a generation is shared by a
+       congruence class, so a low generation says nothing about the enode's own arguments.
+
+       A subterm's generation may be low only because of a congruence merge, and undoing the
+       merge can raise it again. The merge happened before the walk, so a trail entry for the
+       bound is undone first, and the bound never outlives the merge it depends on.
     */
     void context::lower_instance_generation(expr * body, unsigned generation) {
         if (generation == 0)
             return; // update_generation ignores generation 0.
         flet<unsigned> _gen(m_generation, generation);
-        expr_mark visited;
+        obj_hashtable<expr> visited; // only for subterms with no enode, which have no bound to stop at.
         ptr_buffer<expr> todo;
         todo.push_back(body);
         while (!todo.empty()) {
             expr * curr = todo.back();
             todo.pop_back();
-            if (!is_app(curr) || visited.is_marked(curr))
+            if (!is_app(curr))
                 continue;
-            visited.mark(curr, true);
             if (e_internalized(curr)) {
-                enode * e = get_enode(curr);
-                if (!e->is_eq() && get_generation(e) < generation)
+                enode * n = get_enode(curr);
+                if (generation >= n->m_subterm_generation_ub)
                     continue;
-                update_generation(e);
+                update_generation(n);
+                push_trail(value_trail<unsigned>(n->m_subterm_generation_ub));
+                n->m_subterm_generation_ub = generation;
             }
+            else if (visited.contains(curr))
+                continue;
+            else
+                visited.insert(curr);
             todo.append(to_app(curr)->get_num_args(), to_app(curr)->get_args());
         }
     }
@@ -1104,6 +1123,14 @@ namespace smt {
         }
         enode *e = enode::mk(m, get_region(), m_app2enode, n, generation, suppress_args, merge_tf, m_scope_lvl,
                              cgc_enabled, true);
+        // A generation 0 term over generation 0 terms can never drop, so walks can always stop here.
+        // An enode with suppressed arguments says nothing about those arguments, so it does not qualify.
+        if (generation == 0 && (!is_app(n) || e->get_num_args() == to_app(n)->get_num_args())) {
+            e->m_subterm_generation_ub = 0;
+            for (enode * arg : e->get_const_args())
+                if (arg->m_subterm_generation_ub != 0)
+                    e->m_subterm_generation_ub = UINT_MAX;
+        }
         TRACE(mk_enode_detail, tout << "e.get_num_args() = " << e->get_num_args() << "\n";);
         if (m.is_unique_value(n))
             e->mark_as_interpreted();
