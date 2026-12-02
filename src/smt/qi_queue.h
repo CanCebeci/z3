@@ -67,11 +67,12 @@ namespace smt {
         /**
            \brief The generation provenance of a match found by the MAM.
 
-           The match generation is the largest generation among the match's enodes. The
-           dominators are the enodes that have it, and the runner-up is the largest generation
-           of the others. When a dominator's generation drops, the match generation becomes
-           max(runner-up, current generation of the dominators). Once it reaches the runner-up,
-           the record cannot be lowered any further.
+           The match generation is the largest generation among the match's enodes, and at least
+           the generation of the quantifier (the floor). The record stores the enodes whose
+           generation is above the floor; the others can never matter. Only the dominators, the
+           enodes whose generation equals the match generation, are in the index. When one of
+           them drops, the match generation is recomputed from all stored enodes, and the enodes
+           that now dominate are added to the index.
 
            Records follow the scopes of the queue. Generations are not restored on backtracking,
            so a lowered record keeps its lower generation.
@@ -82,22 +83,25 @@ namespace smt {
             app *         m_pat;
             unsigned      m_stamp;
             unsigned      m_generation;
-            unsigned      m_runner_up;
+            unsigned      m_floor;
             unsigned      m_min_top_generation;
             unsigned      m_max_top_generation;
-            unsigned      m_dominators_begin;     // in m_record_dominators
-            unsigned      m_num_dominators;
+            unsigned      m_enodes_begin;         // in m_record_enodes
+            unsigned      m_num_enodes;
+            unsigned      m_num_indexed;          // the first m_num_indexed enodes are in the index
             record_state  m_state = NEW_ENTRY;
             unsigned      m_entry_idx;            // in m_new_entries or m_delayed_entries, depending on m_state
             expr *        m_instance = nullptr;   // the lemma, if it was instantiated and internalized
             unsigned      m_instance_generation = 0;
         };
         svector<match_record>         m_records;
-        ptr_vector<enode>             m_record_dominators;
+        ptr_vector<enode>             m_record_enodes;
+        unsigned                      m_max_record_enodes = 0;
         // owner id of an enode -> (record, stamp) of the records it dominates. Entries whose
         // record was popped are recognized by the stamp and removed lazily.
         vector<svector<std::pair<unsigned, unsigned>>> m_dominated_records;
         unsigned                      m_record_stamp = 0;
+        unsigned_vector               m_to_lower;  // temporary, used in lower_records_of
         unsigned_vector               m_promoted;  // delayed entries whose cost dropped to the eager threshold
         svector<entry>                m_new_entries;
         svector<entry>                m_delayed_entries;
@@ -108,7 +112,7 @@ namespace smt {
             unsigned   m_instances_lim;
             unsigned   m_instantiated_trail_lim;
             unsigned   m_records_lim;
-            unsigned   m_record_dominators_lim;
+            unsigned   m_record_enodes_lim;
         };
         svector<scope>                m_scopes;
 
@@ -120,6 +124,7 @@ namespace smt {
         void add_record(entry & ent, app * pat, unsigned min_top_generation, unsigned max_top_generation,
                         ptr_vector<enode> const & gen_enodes);
         void index_record(enode * n, unsigned rid);
+        void index_dominators(unsigned rid);
         void lower_records_of(unsigned owner_id);
         void lower_record(unsigned rid);
         void lower_instance(match_record & r, quantifier * q, float cost);

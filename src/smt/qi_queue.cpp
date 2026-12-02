@@ -151,59 +151,68 @@ namespace smt {
     }
 
     /**
-       \brief Record the generation provenance of a match found by the MAM. Its generation was
-       computed from the matched enodes and the bindings (the fingerprint's arguments).
+       \brief Record the generation provenance of a match found by the MAM: the matched enodes
+       the match generation was computed from, and the bindings (the fingerprint's arguments).
     */
     void qi_queue::add_record(entry & ent, app * pat, unsigned min_top_generation, unsigned max_top_generation,
                               ptr_vector<enode> const & gen_enodes) {
         quantifier * q = static_cast<quantifier*>(ent.m_qb->get_data());
         unsigned generation = ent.m_generation;
         // The quantifier's own generation is a floor that no enode can lower.
-        unsigned runner_up = m_qm.get_generation(q);
-        if (generation <= runner_up)
+        unsigned floor = m_qm.get_generation(q);
+        if (generation <= floor)
             return;
-        unsigned begin = m_record_dominators.size();
+        unsigned begin = m_record_enodes.size();
         auto add = [&](enode * n) {
-            unsigned g = m_context.get_generation(n);
-            if (g < generation) {
-                runner_up = std::max(runner_up, g);
+            if (m_context.get_generation(n) <= floor)
                 return;
-            }
-            for (unsigned i = begin; i < m_record_dominators.size(); ++i)
-                if (m_record_dominators[i] == n)
+            for (unsigned i = begin; i < m_record_enodes.size(); ++i)
+                if (m_record_enodes[i] == n)
                     return;
-            m_record_dominators.push_back(n);
+            m_record_enodes.push_back(n);
         };
         for (enode * n : gen_enodes)
             add(n);
         for (unsigned i = 0; i < ent.m_qb->get_num_args(); ++i)
             add(ent.m_qb->get_arg(i));
-        unsigned num_dominators = m_record_dominators.size() - begin;
-        if (num_dominators == 0 || generation <= runner_up) {
-            m_record_dominators.shrink(begin);
+        if (m_record_enodes.size() == begin)
             return;
-        }
         unsigned rid = m_records.size();
         match_record r;
         r.m_qb                 = ent.m_qb;
         r.m_pat                = pat;
         r.m_stamp              = ++m_record_stamp;
         r.m_generation         = generation;
-        r.m_runner_up          = runner_up;
+        r.m_floor              = floor;
         r.m_min_top_generation = min_top_generation;
         r.m_max_top_generation = max_top_generation;
-        r.m_dominators_begin   = begin;
-        r.m_num_dominators     = num_dominators;
+        r.m_enodes_begin       = begin;
+        r.m_num_enodes         = m_record_enodes.size() - begin;
+        r.m_num_indexed        = 0;
         r.m_entry_idx          = m_new_entries.size() - 1;
         m_records.push_back(r);
+        m_max_record_enodes = std::max(m_max_record_enodes, m_record_enodes.size());
         ent.m_record = rid;
-        for (unsigned i = begin; i < m_record_dominators.size(); ++i) {
-            enode * d = m_record_dominators[i];
-            index_record(d, rid);
-            // The generation of d is stored in its congruence root, which is lowered when
+        index_dominators(rid);
+    }
+
+    /**
+       \brief Add the enodes of the record that have the match generation to the index, and
+       move them to the indexed prefix of the record's enodes.
+    */
+    void qi_queue::index_dominators(unsigned rid) {
+        match_record & r = m_records[rid];
+        enode ** ns = m_record_enodes.data() + r.m_enodes_begin;
+        for (unsigned i = r.m_num_indexed; i < r.m_num_enodes; ++i) {
+            enode * n = ns[i];
+            if (m_context.get_generation(n) != r.m_generation)
+                continue;
+            std::swap(ns[i], ns[r.m_num_indexed++]);
+            index_record(n, rid);
+            // The generation of n is stored in its congruence root, which is lowered when
             // another member of the class is re-derived at a lower generation.
-            enode * root = m_context.get_cg_root(d);
-            if (root != d)
+            enode * root = m_context.get_cg_root(n);
+            if (root != n)
                 index_record(root, rid);
         }
     }
@@ -231,7 +240,8 @@ namespace smt {
     void qi_queue::lower_records_of(unsigned owner_id) {
         if (owner_id >= m_dominated_records.size())
             return;
-        // lower_record does not add index entries, so the reference stays valid.
+        // Drop the entries of popped records, then lower the rest. Lowering may add index
+        // entries, also to this enode's list, so the records are collected first.
         auto & recs = m_dominated_records[owner_id];
         unsigned j = 0;
         for (unsigned i = 0; i < recs.size(); ++i) {
@@ -239,31 +249,35 @@ namespace smt {
             if (rid >= m_records.size() || m_records[rid].m_stamp != stamp)
                 continue; // popped
             recs[j++] = recs[i];
-            lower_record(rid);
         }
         recs.shrink(j);
+        m_to_lower.reset();
+        for (auto const & [rid, stamp] : recs)
+            m_to_lower.push_back(rid);
+        for (unsigned rid : m_to_lower)
+            lower_record(rid);
     }
 
     void qi_queue::lower_record(unsigned rid) {
         match_record & r = m_records[rid];
-        if (r.m_state == DROPPED || r.m_generation <= r.m_runner_up)
+        if (r.m_state == DROPPED || r.m_generation <= r.m_floor)
             return;
-        enode ** doms = m_record_dominators.data() + r.m_dominators_begin;
-        unsigned generation = r.m_runner_up;
-        for (unsigned i = 0; i < r.m_num_dominators; ++i)
-            generation = std::max(generation, m_context.get_generation(doms[i]));
+        enode * const * ns = m_record_enodes.data() + r.m_enodes_begin;
+        // Only an indexed enode can have dropped below the match generation, so a quick check
+        // on them avoids the full scan when nothing changed.
+        bool dropped = false;
+        for (unsigned i = 0; i < r.m_num_indexed && !dropped; ++i)
+            dropped = m_context.get_generation(ns[i]) < r.m_generation;
+        if (!dropped)
+            return;
+        unsigned generation = r.m_floor;
+        for (unsigned i = 0; i < r.m_num_enodes; ++i)
+            generation = std::max(generation, m_context.get_generation(ns[i]));
         if (generation >= r.m_generation)
             return;
-        // Keep the dominators that still have the match generation. Ties with the runner-up
-        // do not matter: the record cannot be lowered below it.
-        unsigned j = 0;
-        if (generation > r.m_runner_up)
-            for (unsigned i = 0; i < r.m_num_dominators; ++i)
-                if (m_context.get_generation(doms[i]) == generation)
-                    doms[j++] = doms[i];
-        r.m_num_dominators = j;
         r.m_generation = generation;
         m_stats.m_num_lowered_matches++;
+        index_dominators(rid);
 
         quantifier * q = static_cast<quantifier*>(r.m_qb->get_data());
         float cost = get_cost(q, r.m_pat, generation, r.m_min_top_generation, r.m_max_top_generation);
@@ -577,7 +591,7 @@ namespace smt {
         s.m_instances_lim          = m_instances.size();
         s.m_instantiated_trail_lim = m_instantiated_trail.size();
         s.m_records_lim            = m_records.size();
-        s.m_record_dominators_lim  = m_record_dominators.size();
+        s.m_record_enodes_lim      = m_record_enodes.size();
     }
 
     void qi_queue::pop_scope(unsigned num_scopes) {
@@ -594,7 +608,7 @@ namespace smt {
         m_new_entries.reset();
         m_promoted.reset();
         m_records.shrink(s.m_records_lim);
-        m_record_dominators.shrink(s.m_record_dominators_lim);
+        m_record_enodes.shrink(s.m_record_enodes_lim);
         m_scopes.shrink(new_lvl);
         TRACE(new_entries_bug, tout << "[qi:pop-scope]\n";);
     }
@@ -603,7 +617,7 @@ namespace smt {
         m_new_entries.reset();
         m_promoted.reset();
         m_records.reset();
-        m_record_dominators.reset();
+        m_record_enodes.reset();
         m_dominated_records.reset();
         m_delayed_entries.reset();
         m_instances.reset();
@@ -724,6 +738,8 @@ namespace smt {
         st.update("quant instantiations", m_stats.m_num_instances);
         st.update("lazy quant instantiations", m_stats.m_num_lazy_instances);
         st.update("lowered matches", m_stats.m_num_lowered_matches);
+        st.update("match records", m_records.size());
+        st.update("max match record enodes", m_max_record_enodes);
         st.update("lowered instances", m_stats.m_num_lowered_instances);
         st.update("promoted quant instantiations", m_stats.m_num_promoted_instances);
         st.update("missed quant instantiations", m_delayed_entries.size());
