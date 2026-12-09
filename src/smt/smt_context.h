@@ -46,6 +46,7 @@ Revision History:
 #include "util/ref.h"
 #include "util/timer.h"
 #include "util/statistics.h"
+#include "util/map.h"
 #include "smt/fingerprints.h"
 #include "smt/proto_model/proto_model.h"
 #include "smt/theory_user_propagator.h"
@@ -65,6 +66,9 @@ namespace smt {
     class model_generator;
     class context;
     class kernel;
+
+    // Hash table for storing enode -> generation mappings
+    typedef ptr_addr_map<enode, unsigned> enode_generation_table;
 
     struct oom_exception : public z3_error {
         oom_exception() : z3_error(ERR_MEMOUT) {}
@@ -156,6 +160,7 @@ namespace smt {
         vector<enode_vector>        m_decl2enodes;  // decl -> enode (for decls with arity > 0)
         enode_vector                m_empty_vector;
         cg_table                    m_cg_table;
+        enode_generation_table      m_sticky_generation_updates;
         vector<std::pair<enode*, unsigned>>      m_r1_parent_generations; // temporary field used to cache generations between remove_parents_from_cg_table and reinsert_parents_into_cg_table
         struct new_eq {
             enode *                 m_lhs;
@@ -814,6 +819,13 @@ namespace smt {
             return get_bdata(get_bool_var(n));
         }
 
+        void update_generation(enode * n);
+
+        void update_generation(expr * e) {
+            if (is_app(e) && e_internalized(e))
+                update_generation(get_enode(to_app(e)));
+        }
+
         typedef std::pair<expr *, bool> expr_bool_pair;
 
         void ts_visit_child(expr * n, bool gate_ctx, svector<expr_bool_pair> & todo, bool & visited);
@@ -1152,6 +1164,8 @@ namespace smt {
 
         void merge_cgc_generations(enode * e1, unsigned e1_generation, enode * e2);
 
+        void set_generation_sticky(enode * e, unsigned generation);
+
         void invert_trans(enode * n);
 
         theory_var get_closest_var(enode * n, theory_id th_id);
@@ -1163,6 +1177,8 @@ namespace smt {
         void propagate_bool_enode_assignment_core(enode * source, enode * target);
 
         void undo_merge_cgc_generations(enode * e1, unsigned e1_generation, enode * e2, unsigned e2_generation);
+
+        void apply_sticky_updates(enode * e1, unsigned e1_generation, enode * e2, unsigned e2_generation);
 
         void undo_add_eq(enode * r1, enode * n1, unsigned r2_num_parents);
 

@@ -631,6 +631,19 @@ namespace smt {
         }
     }
 
+    // Sticky update to the generation number of the congruence class
+    // Goes out of scope when n is garbage collected.
+    void context::set_generation_sticky(enode * n, unsigned generation) {
+        SASSERT(n->uses_cg_table());
+        SASSERT(!n->is_eq());
+
+        // Callers are responsible for this. Sticky updates are too expensive to accommodate no-ops.
+        SASSERT(generation < get_generation(n));
+
+        set_generation(n, generation);
+        m_sticky_generation_updates.insert(n, generation);
+    }
+
 
     /**
        \brief Reinsert the parents of r1 that were removed from the
@@ -1085,6 +1098,22 @@ namespace smt {
         // TODO: optimization: don't bother unrolling e1 if e1 is an enode about to be garbage collected.
         set_generation(e1, e1_generation);
         set_generation(e2, e2_generation);
+
+        apply_sticky_updates(e1, e1_generation, e2, e2_generation);
+    }
+
+    void context::apply_sticky_updates(enode * e1, unsigned e1_generation, enode * e2, unsigned e2_generation) {
+        SASSERT(e1->uses_cg_table());
+        SASSERT(e2->uses_cg_table());
+        // optimization opportunity: we actually just need to look at updates above the current decision level.
+        // Then we wouldn't have to check for minimum either.
+        for (auto const& [t, generation] : m_sticky_generation_updates) {            
+            if (generation < e1_generation && congruent(t, e1)) {
+                set_generation(e1, generation);
+            } else if (generation < e2_generation && congruent(t, e2)) {
+                set_generation(e2, generation);
+            }
+        }  
     }
 
     /**
