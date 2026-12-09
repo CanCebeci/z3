@@ -215,7 +215,6 @@ namespace {
         unsigned short m_num_args;
         unsigned       m_ireg;
         unsigned       m_oreg;
-        unsigned       m_curr_max_generation = 0;
     };
 
     struct get_cgr : public instruction {
@@ -1881,54 +1880,39 @@ namespace {
             m_pool.recycle(v);
         }
 
-        void update_max_generation(enode * n, enode * prev, enode * min_gen_match=nullptr) {
-            unsigned new_gen = min_gen_match ? min_gen_match->get_generation() : n->get_generation();
-
-            m_max_generation = std::max(m_max_generation, new_gen);
+        void update_max_generation(enode * n, enode * prev) {
+            m_max_generation = std::max(m_max_generation, n->get_generation());
 
             if (m.has_trace_stream() || is_trace_enabled(TraceTag::causality))
                 m_used_enodes.push_back(std::make_tuple(prev, n));
-        }
-
-        void get_f_app(func_decl* lbl, unsigned num_expected_args, enode* curr, enode*& matching_cgr, enode*& min_gen_match) {
-            if (curr->get_decl() == lbl && curr->get_num_args() == num_expected_args) {
-                if (curr->is_cgr() && !matching_cgr)
-                    matching_cgr = curr;
-
-                if (!min_gen_match || min_gen_match->get_generation() > curr->get_generation()) {
-                    min_gen_match = curr;
-                }
-            }
         }
 
         // We have to provide the number of expected arguments because we have flat-assoc applications such as +.
         // Flat-assoc applications may have arbitrary number of arguments.
         enode * get_first_f_app(func_decl * lbl, unsigned num_expected_args, enode * curr) {
             enode * first = curr;
-            enode *matching_cgr = nullptr, *min_gen_match = nullptr;
             do {
-                get_f_app(lbl, num_expected_args, curr, matching_cgr, min_gen_match);
+                if (curr->get_decl() == lbl && curr->is_cgr() && curr->get_num_args() == num_expected_args) {
+                    update_max_generation(curr, first);
+                    return curr;
+                }
                 curr = curr->get_next();
             }
             while (curr != first);
-            if (matching_cgr)
-                update_max_generation(matching_cgr, first, min_gen_match);  
-            return matching_cgr;
+            return nullptr;
         }
 
         enode * get_next_f_app(func_decl * lbl, unsigned num_expected_args, enode * first, enode * curr) {
             curr = curr->get_next();
             while (curr != first) {
-                if (curr->get_decl() == lbl && curr->get_num_args() == num_expected_args && curr->is_cgr()) {
-                    if (m.has_trace_stream() || is_trace_enabled(TraceTag::causality))
-                        m_used_enodes.push_back(std::make_tuple(first, curr));
+                if (curr->get_decl() == lbl && curr->is_cgr() && curr->get_num_args() == num_expected_args) {
+                    update_max_generation(curr, first);
                     return curr;
                 }
                 curr = curr->get_next();
             }
             return nullptr;
         }
-
 
         /**
            \brief Execute the is_cgr instruction.
@@ -2492,7 +2476,6 @@ namespace {
                  m_backtrack_stack[m_top].m_old_max_generation = m_curr_max_generation;                                 \
                  m_backtrack_stack[m_top].m_old_used_enodes_size = m_curr_used_enodes_size;                             \
                  m_backtrack_stack[m_top].m_curr               = m_app;                                                 \
-                 const_cast<bind*>(static_cast<const bind*>(m_pc))->m_curr_max_generation = m_max_generation;                                   \
                  m_top++;
 
             BIND_COMMON();
@@ -2760,8 +2743,7 @@ namespace {
 #define BBIND_COMMON() m_b   = static_cast<const bind*>(bp.m_instr);                                                            \
                        m_n1  = m_registers[m_b->m_ireg];                                                                        \
                        m_app = get_next_f_app(m_b->m_label, m_b->m_num_args, m_n1, bp.m_curr); \
-                       m_max_generation = m_b->m_curr_max_generation;                                                            \
-                       if (!m_app) {                                                                                        \
+                       if (m_app == 0) {                                                                                        \
                            m_top--;                                                                                             \
                            goto backtrack;                                                                                      \
                        }                                                                                                        \
